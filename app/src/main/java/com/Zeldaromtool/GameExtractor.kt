@@ -181,6 +181,9 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
     }
 
     companion object {
+        /** Arquivos até este tamanho são copiados direto, sem o pipeline (menos custo por arquivo). */
+        const val SMALL_FILE = 4 * 1024 * 1024
+
         fun readHeader(ch: FileChannel, base: Long, keys: Keys): ByteArray {
             val hk = keys.need("header_key")
             val raw = readBytes(ch, base, 0xC00)
@@ -205,6 +208,9 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
     private val shortLock = Any()
     private var shortCipher: Cipher? = null
     private val skipBuf = ByteArray(16)
+
+    // Buffer reaproveitado para copiar arquivos pequenos (criado só quando precisa).
+    private var smallBuf: ByteArray? = null
 
     /** Contador AES-CTR. [ctrVal] (só BKTR) substitui os 4 bytes de geração do contador. */
     private fun counterFor(upper: ByteArray, ctrVal: Int?, aligned: Long): ByteArray {
@@ -248,14 +254,8 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
     private fun cipherAt(sec: Section, aligned: Long): Cipher? =
         if (needsCtr(sec)) ctrCipher(sec.ctrUpper, null, aligned) else null
 
-    /**
-     * Lê [len] bytes da posição absoluta [abs] (dentro do NCA) direto em [out] e decifra no
-     * próprio lugar, sem cópias extras nem arrays novos.
-     */
-    private fun readAbsInto(
-        abs: Long, upper: ByteArray, ctrVal: Int?, decrypt: Boolean,
-        len: Int, out: ByteArray, outOff: Int
-    ) {
+    /** Lê [len] bytes crus (sem decifrar) da posição absoluta [abs] (dentro do NCA) em [out]. */
+    private fun preadInto(abs: Long, len: Int, out: ByteArray, outOff: Int) {
         if (len <= 0) return
         val bb = ByteBuffer.wrap(out, outOff, len)
         var rp = base + abs
@@ -264,7 +264,14 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
             if (r < 0) throw IllegalStateException("Arquivo menor do que o esperado")
             rp += r
         }
-        if (!decrypt) return
+    }
+
+    /**
+     * Decifra com AES-CTR, no próprio lugar, [len] bytes de [out] que vieram da posição
+     * absoluta [abs] (dentro do NCA).
+     */
+    private fun ctrInPlace(abs: Long, upper: ByteArray, ctrVal: Int?, len: Int, out: ByteArray, outOff: Int) {
+        if (len <= 0) return
         val aligned = abs and 15L.inv()
         val skip = (abs - aligned).toInt()
         synchronized(shortLock) {
@@ -274,6 +281,29 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
             val dn = c.update(out, outOff, len, out, outOff)
             if (dn != len) throw IllegalStateException("Falha ao decifrar")
         }
+    }
+
+    /**
+     * Lê [len] bytes da posição absoluta [abs] (dentro do NCA) direto em [out] e decifra no
+     * próprio lugar, sem cópias extras nem arrays novos.
+     */
+    private fun readAbsInto(
+        abs: Long, upper: ByteArray, ctrVal: Int?, decrypt: Boolean,
+        len: Int, out: ByteArray, outOff: Int
+    ) {
+        if (len <= 0) return
+        preadInto(abs, len, out, outOff)
+        if (decrypt) ctrInPlace(abs, upper, ctrVal, len, out, outOff)
+    }
+
+    /** Lê [len] bytes crus (sem decifrar) da seção, em UMA leitura. Usado pelo leitor BKTR. */
+    fun readRawInto(sec: Section, pos: Long, len: Int, out: ByteArray, outOff: Int) {
+        preadInto(sec.start + pos, len, out, outOff)
+    }
+
+    /** Decifra no lugar bytes da seção já lidos com [readRawInto], com o contador [ctrVal]. */
+    fun decryptCtrInPlace(sec: Section, pos: Long, len: Int, ctrVal: Int?, out: ByteArray, outOff: Int) {
+        ctrInPlace(sec.start + pos, sec.ctrUpper, ctrVal, len, out, outOff)
     }
 
     /** Lê [len] bytes da seção com AES-CTR puro (e [ctrVal] opcional). Usado pelo leitor BKTR. */
@@ -312,13 +342,27 @@ class Nca(private val ch: FileChannel, private val base: Long, keys: Keys, ticke
 
     /**
      * Decifra e grava [len] bytes a partir de [pos] direto no [out].
-     * Leitura/decifragem e gravação rodam em paralelo (pipeline), com blocos do tamanho
-     * escolhido pelo modo turbo (DeviceTuning.current).
+     * Arquivos pequenos são copiados de uma vez só (sem pipeline). Os grandes rodam com
+     * leitura/decifragem e gravação em paralelo, com blocos do tamanho escolhido pelo modo
+     * turbo (DeviceTuning.current).
      */
     fun copyRange(
         sec: Section, pos: Long, len: Long, out: OutputStream,
         isCancelled: () -> Boolean, onBytes: (Int) -> Unit
     ) {
+        // Caminho rápido para arquivos pequenos: um buffer só, sem criar pipeline por arquivo.
+        if (len <= SMALL_FILE) {
+            if (isCancelled()) throw RomExtractor.Cancelled()
+            val n = len.toInt()
+            if (n > 0) {
+                val buf = smallBuf ?: ByteArray(SMALL_FILE).also { smallBuf = it }
+                readInto(sec, pos, n, buf, 0)
+                out.write(buf, 0, n)
+                onBytes(n)
+            }
+            return
+        }
+
         val tuning = DeviceTuning.current
         val bk = sec.bktr
 
@@ -672,6 +716,20 @@ object GameExtractor {
         }
     }
 
+    /**
+     * Põe os arquivos na ordem em que estão gravados no NCA (seção por seção, por posição).
+     * A listagem do RomFS vem na ordem das pastas, que não tem nada a ver com a ordem dos
+     * dados: ler nessa ordem faz o celular pular de um canto a outro do arquivo. Em ordem
+     * de posição a leitura fica quase sequencial, e o cache do jogo base passa a acertar.
+     */
+    private fun orderForSequentialRead(items: List<Item>): List<Item> {
+        val secOrder = HashMap<Section, Int>()
+        for (item in items) {
+            if (!secOrder.containsKey(item.sec)) secOrder[item.sec] = secOrder.size
+        }
+        return items.sortedWith(compareBy<Item>({ secOrder[it.sec] ?: 0 }, { it.pos }))
+    }
+
     /** Decifra e grava os [items] na pasta [outFolderName], dentro do destino escolhido. */
     internal fun writeItems(
         ctx: Context,
@@ -681,7 +739,8 @@ object GameExtractor {
         isCancelled: () -> Boolean,
         onProgress: (done: Long, total: Long, file: String) -> Unit
     ) {
-        val total = items.sumOf { it.size }
+        val ordered = orderForSequentialRead(items)
+        val total = ordered.sumOf { it.size }
 
         // Caminho direto (rápido) quando possível; senão, SAF com cache de pastas.
         val direct = directRoot(outTreeUri)?.let { File(it, outFolderName) }?.takeIf { it.isDirectory || it.mkdirs() }
@@ -690,7 +749,7 @@ object GameExtractor {
         // Mantém os arquivos extraídos fora da Galeria: .nomedia na raiz e em cada pasta
         // de primeiro nível (exefs, romfs, logo), ANTES de gravar qualquer arquivo.
         sink.markNoMedia("")
-        items.map { safePath(it.path) }
+        ordered.map { safePath(it.path) }
             .filter { it.contains('/') }
             .map { it.substringBefore('/') }
             .distinct()
@@ -707,21 +766,27 @@ object GameExtractor {
         onProgress(
             0, total,
             String.format(
-                "%s • disco %.0f MB/s",
+                "%s • disco %.0f MB/s • gravação %s • %d arquivos",
                 if (DeviceTuning.current.turbo) "Modo turbo ativado" else "Modo padrão",
-                speed
+                speed,
+                if (direct != null) "direta" else "via SAF (lenta)",
+                ordered.size
             )
         )
 
         var done = 0L
         var last = 0L
+        var filesDone = 0
         val startNs = System.nanoTime()
         fun label(name: String): String {
             val sec = (System.nanoTime() - startNs) / 1e9
-            return if (sec < 3.0 || done <= 0L) name
-            else String.format("%s  •  %.0f MB/s", name, done / 1048576.0 / sec)
+            return if (sec < 3.0 || done <= 0L) String.format("%s  •  %d/%d", name, filesDone, ordered.size)
+            else String.format(
+                "%s  •  %d/%d  •  %.0f MB/s",
+                name, filesDone, ordered.size, done / 1048576.0 / sec
+            )
         }
-        for (item in items) {
+        for (item in ordered) {
             if (isCancelled()) throw RomExtractor.Cancelled()
             val path = safePath(item.path)
             try {
@@ -739,8 +804,15 @@ object GameExtractor {
                 sink.discard(path)
                 throw t
             }
-            onProgress(done, total, label(item.path))
+            filesDone++
+            // Com muitos arquivos pequenos, avisar a cada arquivo travava tudo (notificação/tela).
+            val now = System.currentTimeMillis()
+            if (now - last >= 500) {
+                last = now
+                onProgress(done, total, label(item.path))
+            }
         }
+        if (ordered.isNotEmpty()) onProgress(done, total, label(ordered.last().path))
 
         // Releitura final: garante que a Galeria esconda tudo que acabou de ser gravado.
         rescanOutput(ctx, outTreeUri, outFolderName)
@@ -813,9 +885,13 @@ private interface Sink {
 
 /** Gravação direta por caminho real (rápida). */
 private class DirectSink(private val root: File) : Sink {
+    // Pastas que já foram criadas: evita um mkdirs (várias consultas ao disco) por arquivo.
+    private val madeDirs = HashSet<File>()
+
     override fun open(path: String): OutputStream {
         val f = File(root, path)
-        f.parentFile?.mkdirs()
+        val parent = f.parentFile
+        if (parent != null && madeDirs.add(parent)) parent.mkdirs()
         return FileOutputStream(f)
     }
 
