@@ -14,6 +14,10 @@ import java.nio.ByteOrder
  * ler), a busca usa vetores simples e os bytes são lidos e decifrados direto no buffer de
  * destino (sem arrays temporários). Trechos pequenos do jogo base passam por um cache de
  * leitura em blocos alinhados, reaproveitando sempre o mesmo array.
+ *
+ * Novo: um trecho do patch é lido do arquivo UMA vez só (antes era uma leitura por subseção) e
+ * depois decifrado subseção por subseção, no próprio buffer. Em jogos com muitas subseções
+ * pequenas (Tears of the Kingdom) isso corta milhares de leituras pequenas no armazenamento.
  */
 class Bktr(
     private val patch: Nca,
@@ -124,8 +128,13 @@ class Bktr(
         return ans
     }
 
-    /** Lê dados que estão no próprio patch (offset físico [p] dentro da seção) direto em [out]. */
+    /**
+     * Lê dados que estão no próprio patch (offset físico [p] dentro da seção) direto em [out].
+     * O trecho inteiro é lido do arquivo de uma vez; depois cada subseção é decifrada no lugar,
+     * com o seu contador.
+     */
     private fun readPatch(p: Long, len: Int, out: ByteArray, outOff: Int) {
+        patch.readRawInto(sec, p, len, out, outOff)
         var done = 0
         while (done < len) {
             val cur = p + done
@@ -138,7 +147,7 @@ class Bktr(
             }
             val n = minOf((len - done).toLong(), end - cur).toInt()
             if (n <= 0) throw IllegalStateException("Tabela de subseções inconsistente.")
-            patch.readCtrInto(sec, cur, n, ctrVal, out, outOff + done)
+            patch.decryptCtrInPlace(sec, cur, n, ctrVal, out, outOff + done)
             done += n
         }
     }
