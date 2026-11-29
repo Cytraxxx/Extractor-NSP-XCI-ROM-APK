@@ -7,6 +7,20 @@ android {
     namespace = "com.zeldaromtool"
     compileSdk = 34
 
+    // Assinatura FIXA: o mesmo debug.keystore (na pasta app/) em todo build.
+    // Com a mesma assinatura, o Android instala a nova versão por cima da antiga.
+    signingConfigs {
+        getByName("debug") {
+            val ks = file("debug.keystore")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.zeldaromtool"
         minSdk = 26
